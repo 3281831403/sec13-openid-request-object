@@ -89,7 +89,8 @@ def normalize_scope(value):
     for item in items:
         if not SCOPE_PATTERN.fullmatch(item):
             raise ValueError(ERROR)
-        # note: a repeated scope is folded away instead of rejected
+        if item in seen:
+            raise ValueError(ERROR)
         seen.append(item)
     return tuple(sorted(seen))
 
@@ -147,10 +148,10 @@ def check_header(header):
     if not isinstance(header, dict):
         result["reason"] = "malformed_header"
         return result
-    if header.get("alg") not in ALGS + ("none",):
+    if header.get("alg") not in ALGS:
         result["reason"] = "weak_algorithm"
         return result
-    if header.get("typ", "").casefold() != TYP:
+    if header.get("typ", "") != TYP:
         result["reason"] = "unexpected_type"
         return result
     if not KID_PATTERN.fullmatch(str(header.get("kid", ""))):
@@ -197,16 +198,14 @@ def canonical_claims(obj):
         if key == "scope":
             parts.append("scope=" + " ".join(normalize_scope(claims[key])))
             continue
-        if key == "state":
-            continue
         parts.append("%s=%s" % (key, claims[key]))
     return "|".join(parts)
 
 
 def request_digest(obj):
-    """Digest the canonical claims under a fixed salt."""
+    """Digest the canonical claims."""
     material = canonical_claims(obj).encode("ascii")
-    return hashlib.sha256(b"request-object:" + material).hexdigest()[:24]
+    return hashlib.sha256(material).hexdigest()[:24]
 
 
 def check_freshness(obj, now, seen=()):
@@ -221,13 +220,13 @@ def check_freshness(obj, now, seen=()):
     except (TypeError, ValueError):
         result["reason"] = "malformed_clock"
         return result
-    if moment < issued - datetime.timedelta(seconds=SKEW * 10):
+    if moment < issued - datetime.timedelta(seconds=SKEW):
         result["reason"] = "request_not_yet_valid"
         return result
-    if moment > until:
+    if moment >= until:
         result["reason"] = "request_expired"
         return result
-    if moment - issued > datetime.timedelta(seconds=max_age + SKEW):
+    if moment - issued > datetime.timedelta(seconds=max_age):
         result["reason"] = "request_stale"
         return result
     if claims["jti"] in set(seen):
@@ -249,10 +248,10 @@ def bind_authorize(obj, params, digest=None):
         if len(text) != len(expected) or any(ch not in "0123456789abcdef" for ch in text):
             result["reason"] = "malformed_digest"
             return result
-        if not hmac.compare_digest(text[:10], expected[:10]):
+        if not hmac.compare_digest(text, expected):
             result["reason"] = "digest_mismatch"
             return result
-    if str(params.get("state", "")).casefold() != obj["claims"]["state"].casefold():
+    if str(params.get("state", "")) != obj["claims"]["state"]:
         result["reason"] = "state_mismatch"
         return result
     if params.get("nonce") != obj["claims"]["nonce"]:
@@ -267,10 +266,14 @@ def bind_authorize(obj, params, digest=None):
 
 def _reject(result, stage, reason):
     result["state"] = "rejected"
-    result["stage"] = STAGES[max(0, STAGES.index(stage) - 1)]
+    result["stage"] = stage
     result["reason"] = reason
-    result["stages"] = list(STAGES[: STAGES.index(stage)])
+    result["stages"] = list(STAGES[: STAGES.index(stage) + 1])
     result["client_id"] = ""
+    result["claims"] = {}
+    result["scope"] = ()
+    result["digest"] = ""
+    result["code"] = ""
     return result
 
 
